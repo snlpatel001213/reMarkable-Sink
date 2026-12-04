@@ -44,10 +44,10 @@ Zero-dependency Node.js folder watcher that automatically uploads **`.pdf`, `.ep
   ```
 - **Run automatically at macOS login (LaunchAgent):**
   ```bash
-  mkdir -p /Users/supatel/Documents/reMarkable-Sink/logs
-  cp com.remarkable-sink.hmenzagh.plist ~/Library/LaunchAgents/
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.remarkable-sink.hmenzagh.plist
+  ./install-launchagent.sh
   ```
+  This installs the runtime into `~/Library/Application Support/reMarkable-Sink` (outside macOS TCC-protected `~/Documents`), keeps your drop folder symlinked at `~/Desktop/reMarkable-Sink -> ~/reMarkable-Sink`, and registers `com.remarkable-sink.hmenzagh` with `RunAtLoad` + `KeepAlive`.
+  Logs: `~/Library/Logs/reMarkable-Sink/sink.out.log` and `sink.err.log`.
 
 ---
 

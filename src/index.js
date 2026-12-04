@@ -201,6 +201,16 @@ async function chooseTransport(config, hasSubfolders = false) {
   return null;
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
 async function acquireSyncLock(sinkFolder) {
   const lockPath = path.join(sinkFolder, '.sink.lock');
   try {
@@ -213,8 +223,10 @@ async function acquireSyncLock(sinkFolder) {
   } catch (err) {
     if (err.code === 'EEXIST') {
       try {
+        const rawPid = await fs.promises.readFile(lockPath, 'utf8');
+        const holderPid = Number.parseInt(rawPid.trim(), 10);
         const stat = await fs.promises.stat(lockPath);
-        if (Date.now() - stat.mtimeMs > 180_000) {
+        if (!isPidAlive(holderPid) || Date.now() - stat.mtimeMs > 180_000) {
           await fs.promises.unlink(lockPath).catch(() => {});
           return acquireSyncLock(sinkFolder);
         }

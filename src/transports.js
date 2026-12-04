@@ -320,7 +320,7 @@ export async function uploadBatchViaRmapi(items, config) {
     const remoteDir = current || '/';
 
     try {
-      await runCmd(config.rmapiPath, ['-ni', 'put', sourceToUpload, remoteDir], 180_000);
+      await runCmd(config.rmapiPath, ['-ni', 'put', '--force', sourceToUpload, remoteDir], 180_000);
       uploaded.push({ ...item, remotePath: remoteSegments.join('/') || '/' });
     } catch (err) {
       const detail = (err.stderr || err.stdout || err.message || '').trim();
