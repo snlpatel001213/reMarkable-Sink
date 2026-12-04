@@ -1,0 +1,18 @@
+{
+  "name": "reMarkable-Sink",
+  "version": "2.0.0",
+  "description": "Zero-dependency Node.js folder sink for reMarkable tablets (Paper Pro / OS 3+ compatible via SSH, USB Web Interface, or ddvk/rmapi)",
+  "type": "module",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": "https://github.com/hmenzagh/reMarkable-Sink",
+  "author": "hmenzagh",
+  "license": "GNU General Public License v3.0",
+  "scripts": {
+    "start": "node index.js",
+    "once": "node index.js --once",
+    "check": "node index.js --check"
+  }
+}

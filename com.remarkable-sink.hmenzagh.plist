@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+	<dict>
+		<key>Label</key>
+		<string>com.remarkable-sink.hmenzagh</string>
+
+		<key>EnvironmentVariables</key>
+		<dict>
+			<key>PATH</key>
+			<string>/Users/supatel/.nvm/versions/node/v22.22.2/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		</dict>
+
+		<key>WorkingDirectory</key>
+		<string>/Users/supatel/Documents/reMarkable-Sink</string>
+
+		<key>ProgramArguments</key>
+		<array>
+			<string>/bin/zsh</string>
+			<string>/Users/supatel/Documents/reMarkable-Sink/daemon.sh</string>
+		</array>
+
+		<key>RunAtLoad</key>
+		<true/>
+
+		<key>KeepAlive</key>
+		<true/>
+
+		<key>StandardOutPath</key>
+		<string>/Users/supatel/Documents/reMarkable-Sink/logs/sink.out.log</string>
+
+		<key>StandardErrorPath</key>
+		<string>/Users/supatel/Documents/reMarkable-Sink/logs/sink.err.log</string>
+	</dict>
+</plist>
