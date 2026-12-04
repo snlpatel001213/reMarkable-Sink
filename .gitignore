@@ -101,3 +101,7 @@ dist
 
 # TernJS port file
 .tern-port
+
+# Local sink artifacts & downloaded binaries
+bin/rmapi
+inbox/

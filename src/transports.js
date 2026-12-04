@@ -41,7 +41,7 @@ export async function probeUsbWeb(usbHost) {
 
 /**
  * Uploads a single PDF/EPUB via the reMarkable built-in USB Web Interface.
- * Instant ingestion by xochitl with zero service restart.
+ * Instant ingestion by xochitl with zero service restart (flat upload; no subfolder creation).
  */
 export async function uploadViaUsbWeb(filePath, { usbHost }) {
   const fileName = path.basename(filePath);
@@ -82,19 +82,17 @@ export async function resolveSshHost({ host, usbHost, user }) {
 }
 
 /**
- * Finds or creates a top-level folder (CollectionType) in xochitl and returns its UUID.
+ * Finds or creates a single folder (CollectionType) under parentUuid in xochitl.
  */
-async function ensureRemoteFolder(target, folderName) {
-  if (!folderName) return '';
-
-  // Safely pass folder name via base64 to avoid shell quoting issues
+async function ensureRemoteFolderUnderParent(target, folderName, parentUuid) {
   const b64Name = Buffer.from(folderName, 'utf8').toString('base64');
   const findScript = `
 TARGET_NAME=$(printf '%s' '${b64Name}' | base64 -d)
+TARGET_PARENT='${parentUuid}'
 for f in ${XOCHITL_DIR}/*.metadata; do
   [ -f "$f" ] || continue
   if grep -q '"type":[[:space:]]*"CollectionType"' "$f" && \
-     grep -q '"parent":[[:space:]]*""' "$f" && \
+     grep -q "\\"parent\\":[[:space:]]*\\"\${TARGET_PARENT}\\"" "$f" && \
      ! grep -q '"deleted":[[:space:]]*true' "$f"; then
     vname=$(sed -n 's/.*"visibleName":[[:space:]]*"\\([^"]*\\)".*/\\1/p' "$f" | head -n 1)
     if [ "$vname" = "$TARGET_NAME" ]; then
@@ -117,7 +115,7 @@ done
       createdTime: now,
       lastModified: now,
       new: false,
-      parent: '',
+      parent: parentUuid,
       pinned: false,
       source: '',
       type: 'CollectionType',
@@ -137,10 +135,38 @@ printf '{}\n' > "${XOCHITL_DIR}/${folderUuid}.content"
 }
 
 /**
- * Uploads a batch of PDF/EPUB files directly to xochitl over SSH/SCP and restarts xochitl once.
+ * Ensures an entire nested folder path (e.g. ["Sink", "Research", "2026"]) exists on the tablet,
+ * returning the leaf folder UUID (or "" for root).
+ */
+async function ensureRemoteFolderPath(target, folderSegments, cache) {
+  let parentUuid = '';
+  for (const segment of folderSegments) {
+    if (!segment) continue;
+    const cacheKey = `${parentUuid}/${segment}`;
+    if (cache.has(cacheKey)) {
+      parentUuid = cache.get(cacheKey);
+      continue;
+    }
+    parentUuid = await ensureRemoteFolderUnderParent(target, segment, parentUuid);
+    cache.set(cacheKey, parentUuid);
+  }
+  return parentUuid;
+}
+
+function buildRemoteSegments(baseFolder, relSubdirs = []) {
+  const baseParts = (baseFolder || '')
+    .split('/')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [...baseParts, ...relSubdirs.filter(Boolean)];
+}
+
+/**
+ * Uploads a batch of items ({ filePath, relPath, subdirs }) directly to xochitl over SSH/SCP,
+ * preserving nested folder hierarchy, and restarts xochitl once per batch.
  * Works over both Wi-Fi (remarkable.local) and USB (10.11.99.1).
  */
-export async function uploadBatchViaSsh(filePaths, config) {
+export async function uploadBatchViaSsh(items, config) {
   const reachableHost = await resolveSshHost(config);
   if (!reachableHost) {
     throw new Error(
@@ -149,71 +175,80 @@ export async function uploadBatchViaSsh(filePaths, config) {
   }
 
   const target = `${config.user}@${reachableHost}`;
-  const parentUuid = await ensureRemoteFolder(target, config.folder);
+  const folderCache = new Map();
   const uploaded = [];
   const failed = [];
 
-  for (const filePath of filePaths) {
-    const ext = path.extname(filePath).toLowerCase();
+  for (const item of items) {
+    const sourceToUpload = item.uploadPath || item.filePath;
+    const { subdirs = [] } = item;
+    const ext = path.extname(sourceToUpload).toLowerCase();
     const fileType = ext === '.epub' ? 'epub' : 'pdf';
-    const visibleName = path.basename(filePath, ext);
+    const visibleName = path.basename(sourceToUpload, ext);
     const uuid = crypto.randomUUID();
     const now = String(Date.now());
-
-    const metadata = JSON.stringify(
-      {
-        createdTime: now,
-        lastModified: now,
-        new: true,
-        parent: parentUuid,
-        pinned: false,
-        source: '',
-        type: 'DocumentType',
-        visibleName,
-      },
-      null,
-      4,
-    );
-
-    const content = JSON.stringify(
-      {
-        extraMetadata: {},
-        fileType,
-        fontName: '',
-        formatVersion: 2,
-        lineHeight: -1,
-        orientation: 'portrait',
-        pageCount: 0,
-        textScale: 1,
-        zoomMode: 'bestFit',
-      },
-      null,
-      4,
-    );
+    const remoteSegments = buildRemoteSegments(config.folder, subdirs);
 
     try {
+      const parentUuid = await ensureRemoteFolderPath(target, remoteSegments, folderCache);
+
+      const metadata = JSON.stringify(
+        {
+          createdTime: now,
+          lastModified: now,
+          new: true,
+          parent: parentUuid,
+          pinned: false,
+          source: '',
+          type: 'DocumentType',
+          visibleName,
+        },
+        null,
+        4,
+      );
+
+      const content = JSON.stringify(
+        {
+          extraMetadata: {},
+          fileType,
+          fontName: '',
+          formatVersion: 2,
+          lineHeight: -1,
+          orientation: 'portrait',
+          pageCount: 0,
+          textScale: 1,
+          zoomMode: 'bestFit',
+        },
+        null,
+        4,
+      );
+
       // 1. Copy the document binary via scp
       await runCmd(
         'scp',
         [
           ...sshBaseArgs(5),
           '-q',
-          filePath,
+          sourceToUpload,
           `${target}:${XOCHITL_DIR}/${uuid}.${fileType}`,
         ],
         120_000,
       );
 
-      // 2. Write matching .metadata, .content, and .pagedata atomically
+      // 2. Write matching .metadata and .content (avoid 0-byte .pagedata which triggers empty-hash warnings in rm-sync)
       const metaB64 = Buffer.from(metadata + '\n', 'utf8').toString('base64');
       const contentB64 = Buffer.from(content + '\n', 'utf8').toString('base64');
       const writeMetaCmd = `
 printf '%s' '${metaB64}' | base64 -d > "${XOCHITL_DIR}/${uuid}.metadata"
 printf '%s' '${contentB64}' | base64 -d > "${XOCHITL_DIR}/${uuid}.content"
-: > "${XOCHITL_DIR}/${uuid}.pagedata"
 `;
       await runCmd('ssh', [...sshBaseArgs(5), target, writeMetaCmd], 15_000);
-      uploaded.push({ filePath, uuid, host: reachableHost });
+      uploaded.push({
+        ...item,
+        uuid,
+        host: reachableHost,
+        remotePath: remoteSegments.join('/') || '/',
+      });
     } catch (err) {
       // Clean up any partial files for this UUID on failure
       await runCmd(
@@ -221,40 +256,75 @@ printf '%s' '${contentB64}' | base64 -d > "${XOCHITL_DIR}/${uuid}.content"
         [...sshBaseArgs(5), target, `rm -f "${XOCHITL_DIR}/${uuid}."*`],
         10_000,
       ).catch(() => {});
-      failed.push({ filePath, error: err });
+      failed.push({ ...item, error: err });
     }
   }
 
   if (uploaded.length > 0 && config.sshRestartXochitl) {
-    await runCmd('ssh', [...sshBaseArgs(5), target, 'systemctl restart xochitl'], 20_000);
+    try {
+      await runCmd('ssh', [...sshBaseArgs(5), target, 'systemctl restart xochitl'], 20_000);
+    } catch (err) {
+      // Retry once if systemd canceled a concurrent restart job
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        await runCmd('ssh', [...sshBaseArgs(5), target, 'systemctl restart xochitl'], 20_000);
+      } catch (retryErr) {
+        console.warn(`[WARN] Uploaded successfully, but xochitl restart returned: ${retryErr.message}`);
+      }
+    }
   }
 
   return { host: reachableHost, uploaded, failed };
 }
 
 /**
- * Uploads a batch of files via ddvk/rmapi (Cloud sync).
+ * Checks whether ddvk/rmapi binary exists and is authenticated with reMarkable Cloud.
  */
-export async function uploadBatchViaRmapi(filePaths, config) {
+export async function probeRmapi(rmapiPath) {
+  if (!rmapiPath || !fs.existsSync(rmapiPath)) {
+    return { installed: false, authenticated: false, error: 'binary not found' };
+  }
+  try {
+    await runCmd(rmapiPath, ['-ni', 'ls', '/'], 15_000);
+    return { installed: true, authenticated: true };
+  } catch (err) {
+    const msg = (err.stderr || err.stdout || err.message || '').trim();
+    return { installed: true, authenticated: false, error: msg };
+  }
+}
+
+/**
+ * Uploads a batch of items ({ uploadPath, filePath, relPath, subdirs }) via ddvk/rmapi (Cloud sync),
+ * creating nested remote folders as needed. Zero tablet restarts!
+ */
+export async function uploadBatchViaRmapi(items, config) {
   if (!config.rmapiPath || !fs.existsSync(config.rmapiPath)) {
     throw new Error(`rmapi binary not found at PATH_TO_RMAPI="${config.rmapiPath || ''}"`);
   }
 
-  const remoteDir = config.folder ? `/${config.folder.replace(/^\/+/, '')}` : '/';
-  if (remoteDir !== '/') {
-    // Ensure target folder exists (ignore error if already exists)
-    await runCmd(config.rmapiPath, ['mkdir', remoteDir], 30_000).catch(() => {});
-  }
-
+  const createdDirs = new Set();
   const uploaded = [];
   const failed = [];
 
-  for (const filePath of filePaths) {
+  for (const item of items) {
+    const sourceToUpload = item.uploadPath || item.filePath;
+    const remoteSegments = buildRemoteSegments(config.folder, item.subdirs);
+    let current = '';
+    for (const seg of remoteSegments) {
+      current += `/${seg}`;
+      if (!createdDirs.has(current)) {
+        await runCmd(config.rmapiPath, ['-ni', 'mkdir', current], 30_000).catch(() => {});
+        createdDirs.add(current);
+      }
+    }
+    const remoteDir = current || '/';
+
     try {
-      await runCmd(config.rmapiPath, ['put', filePath, remoteDir], 120_000);
-      uploaded.push({ filePath });
+      await runCmd(config.rmapiPath, ['-ni', 'put', sourceToUpload, remoteDir], 180_000);
+      uploaded.push({ ...item, remotePath: remoteSegments.join('/') || '/' });
     } catch (err) {
-      failed.push({ filePath, error: err });
+      const detail = (err.stderr || err.stdout || err.message || '').trim();
+      failed.push({ ...item, error: new Error(detail) });
     }
   }
 

@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  CONVERTIBLE_EXTENSIONS,
+  convertToPdf,
+  findChromeBinary,
+} from './converter.js';
+import {
+  probeRmapi,
   probeUsbWeb,
   resolveSshHost,
   uploadBatchViaRmapi,
@@ -11,6 +17,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
+const IGNORED_DIRS = new Set(['Uploaded', '__MACOSX']);
 
 function parseBool(val, fallback) {
   if (val === undefined || val === '') return fallback;
@@ -19,25 +26,28 @@ function parseBool(val, fallback) {
 
 function getConfig() {
   const sinkFolder = process.env.SINK_FOLDER_PATH || path.join(REPO_ROOT, 'inbox');
-  const allowedExts = (process.env.ALLOWED_EXTENSIONS || '.pdf,.epub')
+  const allowedExts = (process.env.ALLOWED_EXTENSIONS || '.pdf,.epub,.html,.htm,.md,.markdown,.docx')
     .split(',')
     .map((e) => e.trim().toLowerCase())
     .filter(Boolean);
 
+  const defaultRmapi = path.join(REPO_ROOT, 'bin', 'rmapi');
+  const rmapiPath = (process.env.PATH_TO_RMAPI || (fs.existsSync(defaultRmapi) ? defaultRmapi : '')).trim();
+
   return {
     sinkFolder: path.resolve(sinkFolder),
     folder: (process.env.REMARKABLE_FOLDER ?? 'Sink').trim(),
-    transport: (process.env.TRANSPORT || 'auto').trim().toLowerCase(),
+    transport: (process.env.TRANSPORT || 'rmapi').trim().toLowerCase(),
     host: (process.env.REMARKABLE_HOST || 'remarkable.local').trim(),
     usbHost: (process.env.REMARKABLE_USB_HOST || '10.11.99.1').trim(),
     user: (process.env.REMARKABLE_USER || 'root').trim(),
-    rmapiPath: (process.env.PATH_TO_RMAPI || '').trim(),
+    rmapiPath,
     onUploadAction: (process.env.ON_UPLOAD_ACTION || 'archive').trim().toLowerCase(),
     sshRestartXochitl: parseBool(process.env.SSH_RESTART_XOCHITL, true),
-    preferUsbWeb: parseBool(process.env.PREFER_USB_WEB, true),
+    preferUsbWeb: parseBool(process.env.PREFER_USB_WEB, false),
     allowedExts,
     maxFileSizeBytes: Number(process.env.MAX_FILE_SIZE_MB || 100) * 1024 * 1024,
-    debounceMs: Number(process.env.DEBOUNCE_MS || 2000),
+    debounceMs: Number(process.env.DEBOUNCE_MS || 4000),
     retryIntervalMs: Number(process.env.RETRY_INTERVAL_MS || 15_000),
   };
 }
@@ -68,6 +78,39 @@ function isEligibleFile(filePath, config) {
   }
 }
 
+/**
+ * Recursively collects eligible files from sinkFolder, preserving their relative subfolder chain.
+ * Skips hidden directories, __MACOSX, and the top-level Uploaded/ archive directory.
+ */
+async function collectPendingItems(dir, config, subdirs = []) {
+  const items = [];
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch {
+    return items;
+  }
+
+  for (const entry of entries) {
+    if (entry.name.startsWith('.')) continue;
+    const fullPath = path.join(dir, entry.name);
+
+    if (entry.isDirectory()) {
+      if (subdirs.length === 0 && IGNORED_DIRS.has(entry.name)) continue;
+      if (entry.name === '__MACOSX') continue;
+      const nested = await collectPendingItems(fullPath, config, [...subdirs, entry.name]);
+      items.push(...nested);
+    } else if (entry.isFile()) {
+      if (isEligibleFile(fullPath, config)) {
+        const relPath = path.relative(config.sinkFolder, fullPath);
+        items.push({ filePath: fullPath, relPath, subdirs });
+      }
+    }
+  }
+
+  return items;
+}
+
 async function waitForFileStability(filePath, checks = 2, intervalMs = 500) {
   let prevSize = -1;
   for (let i = 0; i < checks; i++) {
@@ -82,127 +125,262 @@ async function waitForFileStability(filePath, checks = 2, intervalMs = 500) {
   return finalStat.size === prevSize && finalStat.size > 0;
 }
 
-async function finalizeUploadedFile(filePath, config) {
-  const base = path.basename(filePath);
-  if (config.onUploadAction === 'delete') {
-    await fs.promises.unlink(filePath);
-    log('INFO', `Deleted local file after confirmed upload: ${base}`);
-    return;
-  }
+/**
+ * Removes empty subdirectories left behind after moving/deleting uploaded files.
+ * Also strips stray Finder .DS_Store files inside otherwise-empty uploaded subfolders.
+ */
+async function pruneEmptyParents(startDir, rootDir) {
+  let current = path.resolve(startDir);
+  const root = path.resolve(rootDir);
 
-  const archiveDir = path.join(config.sinkFolder, 'Uploaded');
-  await fs.promises.mkdir(archiveDir, { recursive: true });
-  let dest = path.join(archiveDir, base);
-  if (fs.existsSync(dest)) {
-    const ext = path.extname(base);
-    const stem = path.basename(base, ext);
-    dest = path.join(archiveDir, `${stem}-${Date.now()}${ext}`);
+  while (current !== root && current.startsWith(root + path.sep)) {
+    let entries;
+    try {
+      entries = await fs.promises.readdir(current);
+    } catch {
+      break;
+    }
+
+    const realEntries = entries.filter((name) => name !== '.DS_Store');
+    if (realEntries.length > 0) break;
+
+    if (entries.includes('.DS_Store')) {
+      await fs.promises.unlink(path.join(current, '.DS_Store')).catch(() => {});
+    }
+    try {
+      await fs.promises.rmdir(current);
+    } catch {
+      break;
+    }
+    current = path.dirname(current);
   }
-  await fs.promises.rename(filePath, dest);
-  log('INFO', `Archived local file to Uploaded/${path.basename(dest)}`);
 }
 
-async function chooseTransport(config) {
+async function finalizeUploadedItem(item, config) {
+  const { filePath, relPath, subdirs } = item;
+  const parentDir = path.dirname(filePath);
+
+  if (config.onUploadAction === 'delete') {
+    await fs.promises.unlink(filePath);
+    log('INFO', `Deleted local file after confirmed upload: ${relPath}`);
+  } else {
+    const archiveDir = path.join(config.sinkFolder, 'Uploaded', ...subdirs);
+    await fs.promises.mkdir(archiveDir, { recursive: true });
+    const base = path.basename(filePath);
+    let dest = path.join(archiveDir, base);
+    if (fs.existsSync(dest)) {
+      const ext = path.extname(base);
+      const stem = path.basename(base, ext);
+      dest = path.join(archiveDir, `${stem}-${Date.now()}${ext}`);
+    }
+    await fs.promises.rename(filePath, dest);
+    log('INFO', `Archived local file to ${path.relative(config.sinkFolder, dest)}`);
+  }
+
+  if (subdirs.length > 0) {
+    await pruneEmptyParents(parentDir, config.sinkFolder);
+  }
+}
+
+async function chooseTransport(config, hasSubfolders = false) {
   if (config.transport !== 'auto') return config.transport;
 
-  if (config.preferUsbWeb && (await probeUsbWeb(config.usbHost))) {
+  // Prefer rmapi (Cloud) first: zero tablet restarts, full nested folder support, works anywhere
+  if (config.rmapiPath && (await probeRmapi(config.rmapiPath)).authenticated) {
+    return 'rmapi';
+  }
+  if (config.preferUsbWeb && !hasSubfolders && (await probeUsbWeb(config.usbHost))) {
     return 'usb-web';
   }
   if (await resolveSshHost(config)) {
     return 'ssh';
   }
-  if (config.rmapiPath && fs.existsSync(config.rmapiPath)) {
-    return 'rmapi';
+  if (config.preferUsbWeb && (await probeUsbWeb(config.usbHost))) {
+    return 'usb-web';
   }
   return null;
 }
 
-async function processPendingFiles(config) {
-  const entries = await fs.promises.readdir(config.sinkFolder);
-  const candidates = entries
-    .map((name) => path.join(config.sinkFolder, name))
-    .filter((fullPath) => isEligibleFile(fullPath, config));
+async function acquireSyncLock(sinkFolder) {
+  const lockPath = path.join(sinkFolder, '.sink.lock');
+  try {
+    const fd = await fs.promises.open(lockPath, 'wx');
+    await fd.writeFile(String(process.pid));
+    await fd.close();
+    return async () => {
+      await fs.promises.unlink(lockPath).catch(() => {});
+    };
+  } catch (err) {
+    if (err.code === 'EEXIST') {
+      try {
+        const stat = await fs.promises.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > 180_000) {
+          await fs.promises.unlink(lockPath).catch(() => {});
+          return acquireSyncLock(sinkFolder);
+        }
+      } catch {
+        return acquireSyncLock(sinkFolder);
+      }
+      return null;
+    }
+    throw err;
+  }
+}
 
+async function prepareItemsForUpload(items) {
+  const ready = [];
+  const cleanups = [];
+  let conversionFailures = 0;
+
+  for (const item of items) {
+    const ext = path.extname(item.filePath).toLowerCase();
+    if (CONVERTIBLE_EXTENSIONS.has(ext)) {
+      try {
+        log('INFO', `Converting ${item.relPath} -> PDF...`);
+        const { pdfPath, cleanup } = await convertToPdf(item.filePath);
+        cleanups.push(cleanup);
+        ready.push({ ...item, uploadPath: pdfPath, convertedFrom: ext });
+      } catch (err) {
+        conversionFailures++;
+        log('ERROR', `Failed to convert ${item.relPath} to PDF: ${err.message}`);
+      }
+    } else {
+      ready.push({ ...item, uploadPath: item.filePath });
+    }
+  }
+
+  return { ready, cleanups, conversionFailures };
+}
+
+async function processPendingFiles(config) {
+  const releaseLock = await acquireSyncLock(config.sinkFolder);
+  if (!releaseLock) {
+    log('INFO', 'Another reMarkable-Sink instance is currently syncing; skipping overlapping cycle.');
+    return { uploadedCount: 0, pendingCount: 0 };
+  }
+
+  try {
+    return await processPendingFilesUnlocked(config);
+  } finally {
+    await releaseLock();
+  }
+}
+
+async function processPendingFilesUnlocked(config) {
+  const candidates = await collectPendingItems(config.sinkFolder, config);
   if (candidates.length === 0) return { uploadedCount: 0, pendingCount: 0 };
 
   // Ensure files have finished writing
-  const stableFiles = [];
-  for (const filePath of candidates) {
+  const stableItems = [];
+  for (const item of candidates) {
     try {
-      if (await waitForFileStability(filePath)) {
-        stableFiles.push(filePath);
+      if (await waitForFileStability(item.filePath)) {
+        stableItems.push(item);
       }
     } catch {
       // File disappeared before upload
     }
   }
-  if (stableFiles.length === 0) return { uploadedCount: 0, pendingCount: 0 };
+  if (stableItems.length === 0) return { uploadedCount: 0, pendingCount: 0 };
 
-  const activeTransport = await chooseTransport(config);
+  const hasSubfolders = stableItems.some((item) => item.subdirs.length > 0);
+  const activeTransport = await chooseTransport(config, hasSubfolders);
   if (!activeTransport) {
     log(
       'WARN',
-      `Tablet offline (${stableFiles.length} file(s) safely queued in ${config.sinkFolder}). Will retry automatically.`,
+      `No active transport available (${stableItems.length} file(s) safely queued in ${config.sinkFolder}). Will retry automatically.`,
     );
-    return { uploadedCount: 0, pendingCount: stableFiles.length };
+    return { uploadedCount: 0, pendingCount: stableItems.length };
   }
 
-  log('INFO', `Uploading ${stableFiles.length} file(s) via [${activeTransport}]...`);
+  // Pre-check rmapi auth before burning time converting files
+  if (activeTransport === 'rmapi') {
+    const status = await probeRmapi(config.rmapiPath);
+    if (!status.installed) {
+      log('ERROR', `rmapi binary not found at "${config.rmapiPath}".`);
+      return { uploadedCount: 0, pendingCount: stableItems.length };
+    }
+    if (!status.authenticated) {
+      log(
+        'WARN',
+        `rmapi is not logged in yet. Run "${config.rmapiPath}" once in Terminal and enter your 8-character code from https://my.remarkable.com/device/browser/connect`,
+      );
+      return { uploadedCount: 0, pendingCount: stableItems.length };
+    }
+  }
 
+  const { ready, cleanups, conversionFailures } = await prepareItemsForUpload(stableItems);
   let uploadedCount = 0;
 
-  if (activeTransport === 'usb-web') {
-    for (const filePath of stableFiles) {
-      try {
-        await uploadViaUsbWeb(filePath, config);
-        log('INFO', `Uploaded via USB Web Interface: ${path.basename(filePath)}`);
-        await finalizeUploadedFile(filePath, config);
+  try {
+    if (ready.length === 0) {
+      return { uploadedCount: 0, pendingCount: stableItems.length };
+    }
+
+    log('INFO', `Uploading ${ready.length} file(s) via [${activeTransport}]...`);
+
+    if (activeTransport === 'rmapi') {
+      const { uploaded, failed } = await uploadBatchViaRmapi(ready, config);
+      for (const item of uploaded) {
+        const suffix = item.convertedFrom ? ` (converted from ${item.convertedFrom})` : '';
+        log('INFO', `Uploaded via rmapi -> "/${item.remotePath}": ${item.relPath}${suffix}`);
+        await finalizeUploadedItem(item, config);
         uploadedCount++;
-      } catch (err) {
-        log('ERROR', `Failed to upload ${path.basename(filePath)} via usb-web: ${err.message}`);
       }
+      for (const item of failed) {
+        log('ERROR', `Failed to upload ${item.relPath} via rmapi: ${item.error.message}`);
+      }
+    } else if (activeTransport === 'usb-web') {
+      if (hasSubfolders) {
+        log('WARN', 'USB Web Interface uploads are flat (subfolder hierarchy requires rmapi or ssh transport).');
+      }
+      for (const item of ready) {
+        try {
+          await uploadViaUsbWeb(item.uploadPath, config);
+          const suffix = item.convertedFrom ? ` (converted from ${item.convertedFrom})` : '';
+          log('INFO', `Uploaded via USB Web Interface: ${item.relPath}${suffix}`);
+          await finalizeUploadedItem(item, config);
+          uploadedCount++;
+        } catch (err) {
+          log('ERROR', `Failed to upload ${item.relPath} via usb-web: ${err.message}`);
+        }
+      }
+    } else if (activeTransport === 'ssh') {
+      const { host, uploaded, failed } = await uploadBatchViaSsh(ready, config);
+      for (const item of uploaded) {
+        const suffix = item.convertedFrom ? ` (converted from ${item.convertedFrom})` : '';
+        log(
+          'INFO',
+          `Uploaded via SSH (${host}) -> "${item.remotePath}" [${item.uuid}]: ${item.relPath}${suffix}`,
+        );
+        await finalizeUploadedItem(item, config);
+        uploadedCount++;
+      }
+      for (const item of failed) {
+        log('ERROR', `Failed to upload ${item.relPath} via ssh: ${item.error.message}`);
+      }
+    } else {
+      throw new Error(`Unknown TRANSPORT="${activeTransport}". Use rmapi, auto, ssh, or usb-web.`);
     }
-  } else if (activeTransport === 'ssh') {
-    const { host, uploaded, failed } = await uploadBatchViaSsh(stableFiles, config);
-    for (const item of uploaded) {
-      log(
-        'INFO',
-        `Uploaded via SSH (${host}) -> "${config.folder || '/'}" [${item.uuid}]: ${path.basename(item.filePath)}`,
-      );
-      await finalizeUploadedFile(item.filePath, config);
-      uploadedCount++;
-    }
-    for (const item of failed) {
-      log('ERROR', `Failed to upload ${path.basename(item.filePath)} via ssh: ${item.error.message}`);
-    }
-  } else if (activeTransport === 'rmapi') {
-    const { uploaded, failed } = await uploadBatchViaRmapi(stableFiles, config);
-    for (const item of uploaded) {
-      log('INFO', `Uploaded via rmapi -> "/${config.folder}": ${path.basename(item.filePath)}`);
-      await finalizeUploadedFile(item.filePath, config);
-      uploadedCount++;
-    }
-    for (const item of failed) {
-      log('ERROR', `Failed to upload ${path.basename(item.filePath)} via rmapi: ${item.error.message}`);
-    }
-  } else {
-    throw new Error(`Unknown TRANSPORT="${activeTransport}". Use auto, ssh, usb-web, or rmapi.`);
+  } finally {
+    await Promise.all(cleanups.map((fn) => fn()));
   }
 
-  return { uploadedCount, pendingCount: stableFiles.length - uploadedCount };
+  return { uploadedCount, pendingCount: stableItems.length - uploadedCount + (conversionFailures ? 0 : 0) };
 }
 
 async function runCheck(config) {
   fs.mkdirSync(config.sinkFolder, { recursive: true });
+  const rmapiStatus = await probeRmapi(config.rmapiPath);
   const usbWebOk = await probeUsbWeb(config.usbHost);
   const sshHost = await resolveSshHost(config);
-  const rmapiOk = Boolean(config.rmapiPath && fs.existsSync(config.rmapiPath));
+  const chromeBin = findChromeBinary();
 
   let selected = config.transport;
   if (selected === 'auto') {
-    if (config.preferUsbWeb && usbWebOk) selected = 'usb-web';
+    if (rmapiStatus.authenticated) selected = 'rmapi';
+    else if (config.preferUsbWeb && usbWebOk) selected = 'usb-web';
     else if (sshHost) selected = 'ssh';
-    else if (rmapiOk) selected = 'rmapi';
     else selected = null;
   }
 
@@ -210,13 +388,23 @@ async function runCheck(config) {
   console.log('-----------------------------------');
   console.log(`Sink folder:        ${config.sinkFolder}`);
   console.log(`Target folder:      ${config.folder || '(root)'}`);
+  console.log(`Subfolder support:  recursive (rmapi / ssh)`);
   console.log(`Allowed types:      ${config.allowedExts.join(', ')}`);
+  console.log(`PDF Converter:      ${chromeBin ? `READY (${chromeBin} + textutil)` : 'MISSING Chrome'}`);
   console.log(`Post-upload action: ${config.onUploadAction}`);
   console.log(`Configured mode:    ${config.transport}`);
+  console.log(
+    `rmapi (Cloud):      ${
+      !rmapiStatus.installed
+        ? 'not installed'
+        : rmapiStatus.authenticated
+          ? `ONLINE & AUTHENTICATED (${config.rmapiPath})`
+          : `INSTALLED — NEEDS ONE-TIME LOGIN (run: ${config.rmapiPath})`
+    }`,
+  );
   console.log(`USB Web (${config.usbHost}): ${usbWebOk ? 'ONLINE' : 'offline / disabled'}`);
   console.log(`SSH (${config.host} / ${config.usbHost}): ${sshHost ? `ONLINE (${config.user}@${sshHost})` : 'unreachable'}`);
-  console.log(`rmapi (Cloud):      ${rmapiOk ? `FOUND (${config.rmapiPath})` : 'not configured'}`);
-  console.log(`Active transport:   ${selected || 'NONE (tablet offline)'}`);
+  console.log(`Active transport:   ${selected || 'NONE'}`);
 }
 
 export async function main(args = []) {
@@ -234,7 +422,10 @@ export async function main(args = []) {
     return;
   }
 
-  log('INFO', `Watching ${config.sinkFolder} (mode=${config.transport}, target="${config.folder}", action=${config.onUploadAction})`);
+  log(
+    'INFO',
+    `Watching ${config.sinkFolder} recursively (mode=${config.transport}, target="${config.folder}", action=${config.onUploadAction})`,
+  );
 
   let busy = false;
   let rerunRequested = false;
@@ -270,9 +461,11 @@ export async function main(args = []) {
   // Initial scan on startup
   await triggerSync();
 
-  // Real-time watcher (native Node.js fs.watch — no watchman needed)
-  const watcher = fs.watch(config.sinkFolder, (_eventType, filename) => {
-    if (!filename || filename === 'Uploaded' || filename.startsWith('.')) return;
+  // Real-time recursive watcher (native macOS FSEvents via Node.js fs.watch — no watchman needed)
+  const watcher = fs.watch(config.sinkFolder, { recursive: true }, (_eventType, filename) => {
+    if (!filename) return;
+    const firstPart = filename.split(path.sep)[0];
+    if (IGNORED_DIRS.has(firstPart) || firstPart.startsWith('.')) return;
     scheduleSync();
   });
 
@@ -280,7 +473,7 @@ export async function main(args = []) {
     log('ERROR', `fs.watch error: ${err.message}`);
   });
 
-  // Periodic retry timer so files queued while tablet is offline sync automatically on reconnect
+  // Periodic retry timer so queued files sync automatically once online / authenticated
   const retryTimer = setInterval(() => {
     void triggerSync();
   }, config.retryIntervalMs);
