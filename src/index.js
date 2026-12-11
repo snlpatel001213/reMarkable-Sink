@@ -5,6 +5,7 @@ import {
   CONVERTIBLE_EXTENSIONS,
   convertToPdf,
   findChromeBinary,
+  findLibreOfficeBinary,
 } from './converter.js';
 import {
   probeRmapi,
@@ -387,6 +388,7 @@ async function runCheck(config) {
   const usbWebOk = await probeUsbWeb(config.usbHost);
   const sshHost = await resolveSshHost(config);
   const chromeBin = findChromeBinary();
+  const sofficeBin = findLibreOfficeBinary();
 
   let selected = config.transport;
   if (selected === 'auto') {
@@ -402,7 +404,9 @@ async function runCheck(config) {
   console.log(`Target folder:      ${config.folder || '(root)'}`);
   console.log(`Subfolder support:  recursive (rmapi / ssh)`);
   console.log(`Allowed types:      ${config.allowedExts.join(', ')}`);
-  console.log(`PDF Converter:      ${chromeBin ? `READY (${chromeBin} + textutil)` : 'MISSING Chrome'}`);
+  const docxEngine = sofficeBin ? `LibreOffice (${sofficeBin})` : 'built-in OOXML -> Chrome (full color & diagrams)';
+  console.log(`PDF Converter:      ${chromeBin ? `READY (${chromeBin})` : 'MISSING Chrome'}`);
+  console.log(`DOCX Engine:        ${docxEngine}`);
   console.log(`Post-upload action: ${config.onUploadAction}`);
   console.log(`Configured mode:    ${config.transport}`);
   console.log(

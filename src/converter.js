@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { convertDocxToHtml } from './docx.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -15,10 +16,24 @@ const CHROME_CANDIDATES = [
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
 ].filter(Boolean);
 
+const SOFFICE_CANDIDATES = [
+  process.env.SOFFICE_PATH,
+  '/Applications/LibreOffice.app/Contents/MacOS/soffice',
+  '/opt/homebrew/bin/soffice',
+  '/usr/local/bin/soffice',
+].filter(Boolean);
+
 export const CONVERTIBLE_EXTENSIONS = new Set(['.html', '.htm', '.md', '.markdown', '.docx']);
 
 export function findChromeBinary() {
   for (const p of CHROME_CANDIDATES) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+export function findLibreOfficeBinary() {
+  for (const p of SOFFICE_CANDIDATES) {
     if (fs.existsSync(p)) return p;
   }
   return null;
@@ -198,6 +213,10 @@ const PRINT_CSS = `
   size: A4;
   margin: 18mm 16mm;
 }
+* {
+  -webkit-print-color-adjust: exact !important;
+  print-color-adjust: exact !important;
+}
 body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   font-size: 11pt;
@@ -282,15 +301,42 @@ async function printHtmlFileToPdf(htmlPath, outPdfPath) {
       '--no-first-run',
       '--no-default-browser-check',
       '--no-pdf-header-footer',
-      '--virtual-time-budget=5000',
+      '--virtual-time-budget=10000',
       `--print-to-pdf=${outPdfPath}`,
       fileUrl,
     ],
-    { timeout: 60_000, maxBuffer: 10 * 1024 * 1024 },
+    { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
   );
 
   if (!fs.existsSync(outPdfPath) || fs.statSync(outPdfPath).size === 0) {
     throw new Error(`Chrome failed to generate PDF for ${path.basename(htmlPath)}`);
+  }
+}
+
+async function convertDocxViaLibreOffice(sofficeBin, sourcePath, tmpDir, outPdfPath) {
+  const profileDir = path.join(tmpDir, 'lo-profile');
+  await fs.promises.mkdir(profileDir, { recursive: true });
+  const profileUrl = pathToFileURL(profileDir).href;
+
+  await execFileAsync(
+    sofficeBin,
+    [
+      '--headless',
+      '--nologo',
+      '--nodefault',
+      '--nofirststartwizard',
+      `-env:UserInstallation=${profileUrl}`,
+      '--convert-to',
+      'pdf',
+      '--outdir',
+      tmpDir,
+      sourcePath,
+    ],
+    { timeout: 120_000, maxBuffer: 10 * 1024 * 1024 },
+  );
+
+  if (!fs.existsSync(outPdfPath) || fs.statSync(outPdfPath).size === 0) {
+    throw new Error(`LibreOffice failed to generate PDF for ${path.basename(sourcePath)}`);
   }
 }
 
@@ -327,26 +373,15 @@ export async function convertToPdf(sourcePath) {
       await fs.promises.writeFile(tmpHtml, htmlDoc, 'utf8');
       await printHtmlFileToPdf(tmpHtml, outPdfPath);
     } else if (ext === '.docx') {
-      const tmpHtml = path.join(tmpDir, `${baseName}.html`);
-      await execFileAsync('/usr/bin/textutil', ['-convert', 'html', '-output', tmpHtml, sourcePath], {
-        timeout: 60_000,
-      });
+      const mode = (process.env.DOCX_CONVERTER || 'auto').trim().toLowerCase();
+      const sofficeBin = mode !== 'ooxml' ? findLibreOfficeBinary() : null;
 
-      // Inject clean print styling so tables and images fit nicely on A4 / Paper Pro
-      let html = await fs.promises.readFile(tmpHtml, 'utf8');
-      const docxOverrideCss = `<style>
-@page { size: A4; margin: 16mm 15mm; }
-body { max-width: 100%; word-wrap: break-word; overflow-wrap: break-word; line-height: 1.45; }
-img { max-width: 100% !important; height: auto !important; }
-table { max-width: 100% !important; border-collapse: collapse; }
-</style>`;
-      if (html.includes('</head>')) {
-        html = html.replace('</head>', `${docxOverrideCss}\n</head>`);
+      if (sofficeBin && (mode === 'auto' || mode === 'soffice')) {
+        await convertDocxViaLibreOffice(sofficeBin, sourcePath, tmpDir, outPdfPath);
       } else {
-        html = `${docxOverrideCss}\n${html}`;
+        const { htmlPath } = await convertDocxToHtml(sourcePath, tmpDir, baseName);
+        await printHtmlFileToPdf(htmlPath, outPdfPath);
       }
-      await fs.promises.writeFile(tmpHtml, html, 'utf8');
-      await printHtmlFileToPdf(tmpHtml, outPdfPath);
     } else {
       throw new Error(`Unsupported conversion extension: ${ext}`);
     }
