@@ -9,10 +9,10 @@ Zero-dependency Node.js folder watcher that automatically uploads **`.pdf`, `.ep
 ## Features
 
 - **Zero tablet restarts (`TRANSPORT=rmapi`):** Uploads directly from your Mac to reMarkable Cloud via `ddvk/rmapi` (`v0.0.35`, native Apple Silicon `arm64`), so `xochitl` never restarts and `rm-sync` never times out pushing bulk files over tablet Wi-Fi.
-- **Automatic PDF conversion:** Drop `.html`, `.htm`, `.md`, `.markdown`, or `.docx` files and they are automatically converted to crisp A4 PDFs before upload:
+- **Automatic PDF conversion:** Drop `.html`, `.htm`, `.md`, `.markdown`, or `.docx` files and they are automatically converted to crisp full-color PDFs before upload:
   - `.html` / `.htm` → Google Chrome Headless (`--no-pdf-header-footer`, full CSS/JS/color preserved)
-  - `.md` / `.markdown` → Styled HTML → Google Chrome Headless
-  - `.docx` → macOS `textutil` → styled HTML → Google Chrome Headless
+  - `.md` / `.markdown` → Styled HTML (`print-color-adjust: exact`) → Google Chrome Headless
+  - `.docx` → Built-in zero-dependency OOXML → HTML converter (preserving embedded diagrams/images, colors, shading, tables, borders, headers & footers) → Google Chrome Headless (or LibreOffice `soffice` automatically if installed)
 - **Recursive folder sync:** Pasting `Research/AI/paper.pdf` into `/Users/supatel/Desktop/reMarkable-Sink` creates `Sink/Research/AI/paper` on your reMarkable and archives the original under `Uploaded/Research/AI/paper.pdf`.
 
 ---

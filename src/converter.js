@@ -293,6 +293,9 @@ async function printHtmlFileToPdf(htmlPath, outPdfPath) {
   }
 
   const fileUrl = pathToFileURL(htmlPath).href;
+  const chromeProfileDir = path.join(path.dirname(outPdfPath), '.chrome-profile');
+  await fs.promises.mkdir(chromeProfileDir, { recursive: true });
+
   await execFileAsync(
     chrome,
     [
@@ -302,6 +305,7 @@ async function printHtmlFileToPdf(htmlPath, outPdfPath) {
       '--no-default-browser-check',
       '--no-pdf-header-footer',
       '--virtual-time-budget=10000',
+      `--user-data-dir=${chromeProfileDir}`,
       `--print-to-pdf=${outPdfPath}`,
       fileUrl,
     ],

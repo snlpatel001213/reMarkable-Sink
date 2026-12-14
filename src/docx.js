@@ -331,15 +331,15 @@ function mapFontStack(fontName) {
   const clean = fontName.trim();
   const lower = clean.toLowerCase();
   if (lower === 'calibri' || lower === 'carlito' || lower === 'aptos') {
-    return `"${clean}", "Carlito", -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
+    return `"${clean}", "Carlito", "Helvetica Neue", Arial, sans-serif`;
   }
   if (lower === 'cambria' || lower === 'georgia' || lower === 'times new roman' || lower === 'garamond') {
     return `"${clean}", Georgia, "Times New Roman", serif`;
   }
   if (lower === 'consolas' || lower === 'courier new' || lower === 'menlo' || lower === 'monaco' || lower === 'jetbrains mono') {
-    return `"${clean}", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace`;
+    return `"${clean}", Menlo, Monaco, Consolas, "Courier New", monospace`;
   }
-  return `"${clean}", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif`;
+  return `"${clean}", "Helvetica Neue", Arial, sans-serif`;
 }
 
 function mapBorderCss(borderEl, theme) {
@@ -861,7 +861,7 @@ function tokensToCssContent(tokens) {
   return parts.length > 0 ? parts.join(' ') : null;
 }
 
-function extractMarginBoxStyles(xmlDoc, position, ctx) {
+function extractMarginBoxStyles(xmlDoc, position, ctx, marginHeightPt = 60) {
   // position: 'top' | 'bottom'
   if (!xmlDoc) return '';
   const root = child(xmlDoc, position === 'top' ? 'hdr' : 'ftr');
@@ -942,15 +942,7 @@ function extractMarginBoxStyles(xmlDoc, position, ctx) {
           fontFamily: rightStyle.fontFamily,
           textAlign: 'right',
         };
-        if (pPr.backgroundColor) {
-          boxes.center = {
-            content: '""',
-            backgroundColor: pPr.backgroundColor,
-            color: firstStyle.color || '#1A2330',
-            fontSizePt: firstStyle.fontSizePt || 8.5,
-            textAlign: 'center',
-          };
-        }
+        // Intentionally omit boxes.center so @top-left and @top-right share 100% width with no text clipping
       } else {
         const slot = pPr.textAlign === 'right' ? 'right' : pPr.textAlign === 'center' ? 'center' : 'left';
         const content = tokensToCssContent(tokens);
@@ -965,21 +957,18 @@ function extractMarginBoxStyles(xmlDoc, position, ctx) {
             fontFamily: firstStyle.fontFamily,
             textAlign: slot,
           };
-          if (pPr.backgroundColor) {
-            for (const other of ['left', 'center', 'right']) {
-              if (!boxes[other]) {
-                boxes[other] = { content: '""', backgroundColor: pPr.backgroundColor, fontSizePt: firstStyle.fontSizePt || 8.5 };
-              }
-            }
-          }
         }
       }
     }
   }
 
-  // Emit CSS rules for @top-* / @bottom-*
+  // Emit CSS rules for @top-* / @bottom-* with sleek bar height (~20pt)
   const rules = [];
-  const hasBarBg = Boolean(boxes.left?.backgroundColor || boxes.center?.backgroundColor || boxes.right?.backgroundColor);
+  const barHeightPt = 20;
+  const slack = Math.max(8, marginHeightPt - barHeightPt);
+  const topGap = position === 'top' ? +(slack * 0.45).toFixed(1) : +(slack * 0.35).toFixed(1);
+  const bottomGap = +(slack - topGap).toFixed(1);
+
   for (const slot of ['left', 'center', 'right']) {
     const b = boxes[slot];
     if (!b) continue;
@@ -995,10 +984,9 @@ function extractMarginBoxStyles(xmlDoc, position, ctx) {
     if (b.italic) decls.push('font-style: italic;');
     if (b.backgroundColor) {
       decls.push(`background-color: ${b.backgroundColor};`);
-      decls.push('padding: 4pt 8pt;');
-      decls.push(position === 'top' ? 'margin-top: 10pt; margin-bottom: 10pt;' : 'margin-top: 8pt; margin-bottom: 10pt;');
-    } else if (hasBarBg) {
-      decls.push('padding: 4pt 8pt;');
+      decls.push('padding: 3pt 8pt;');
+      decls.push(`margin-top: ${topGap}pt;`);
+      decls.push(`margin-bottom: ${bottomGap}pt;`);
     }
     rules.push(`  @${position}-${slot} {\n    ${decls.join('\n    ')}\n  }`);
   }
@@ -1716,14 +1704,14 @@ export async function convertDocxToHtml(docxPath, outDir, title = 'Document') {
       const rel = rels.get(attr(hdrRef, 'id'));
       if (rel) {
         const hdrXml = await readXmlIfExists(path.join(wordDir, rel.target));
-        headerCss = extractMarginBoxStyles(hdrXml, 'top', ctx);
+        headerCss = extractMarginBoxStyles(hdrXml, 'top', ctx, marginTopPt);
       }
     }
     if (ftrRef) {
       const rel = rels.get(attr(ftrRef, 'id'));
       if (rel) {
         const ftrXml = await readXmlIfExists(path.join(wordDir, rel.target));
-        footerCss = extractMarginBoxStyles(ftrXml, 'bottom', ctx);
+        footerCss = extractMarginBoxStyles(ftrXml, 'bottom', ctx, marginBottomPt);
       }
     }
   }

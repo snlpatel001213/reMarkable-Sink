@@ -23,6 +23,7 @@ sed -i '' "s|^PATH_TO_RMAPI=.*|PATH_TO_RMAPI='$APP_DIR/bin/rmapi'|" "$APP_DIR/.e
 cp "$REPO_DIR/$PLIST_NAME" "$HOME/Library/LaunchAgents/$PLIST_NAME"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
+sleep 1
 launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/$PLIST_NAME"
 launchctl enable "gui/$(id -u)/$LABEL"
 
